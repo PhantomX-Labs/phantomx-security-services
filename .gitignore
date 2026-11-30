@@ -1,0 +1,6 @@
+/target
+/data
+*.key
+*.pem
+*.crt
+.env

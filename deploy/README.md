@@ -41,7 +41,7 @@ keeps producing and validating blocks if this host is down.
 On a build machine (or directly on VPS B if it has a Rust toolchain):
 
 ```bash
-git clone https://github.com/luna2maxy/phantomx-security-services.git
+git clone https://github.com/PhantomX-Labs/phantomx-security-services.git
 cd phantomx-security-services
 cargo build --release --workspace
 cargo test --workspace

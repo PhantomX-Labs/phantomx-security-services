@@ -1,0 +1,37 @@
+[Unit]
+Description=PhantomX external audit sink
+Documentation=file:/opt/phantomx-security/README.md
+After=network-online.target wg-quick@wg0.service
+Wants=network-online.target
+Requires=wg-quick@wg0.service
+
+[Service]
+Type=simple
+User=phantomx-sec
+Group=phantomx-sec
+UMask=0077
+EnvironmentFile=/etc/phantomx-security/audit-sink.env
+ExecStart=/opt/phantomx-security/bin/phantomx-audit-sink \
+  --listen ${AUDIT_SINK_LISTEN} \
+  --log-path ${AUDIT_LOG_PATH} \
+  --state-path ${AUDIT_STATE_PATH}
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65536
+StateDirectory=phantomx-security/audit
+StateDirectoryMode=0700
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

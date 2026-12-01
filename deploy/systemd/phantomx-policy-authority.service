@@ -1,0 +1,37 @@
+[Unit]
+Description=PhantomX signed anti-sybil policy authority
+Documentation=file:/opt/phantomx-security/README.md
+After=network-online.target wg-quick@wg0.service
+Wants=network-online.target
+Requires=wg-quick@wg0.service
+
+[Service]
+Type=simple
+User=phantomx-sec
+Group=phantomx-sec
+UMask=0077
+EnvironmentFile=/etc/phantomx-security/policy-authority.env
+ExecStart=/opt/phantomx-security/bin/phantomx-policy-authority \
+  --listen ${POLICY_AUTHORITY_LISTEN} \
+  --state-path ${POLICY_STATE_PATH} \
+  --key-path ${POLICY_KEY_PATH}
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65536
+StateDirectory=phantomx-security/policy
+StateDirectoryMode=0700
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

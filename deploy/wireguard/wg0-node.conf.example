@@ -1,0 +1,11 @@
+# Node/pool-host side: /etc/wireguard/wg0.conf
+# Replace every <PLACEHOLDER>. Keep this file mode 0600.
+[Interface]
+Address = 10.66.0.11/24
+PrivateKey = <NODE_HOST_PRIVATE_KEY>
+
+[Peer]
+PublicKey = <SECURITY_HOST_PUBLIC_KEY>
+Endpoint = <SECURITY_HOST_PUBLIC_IP>:51820
+AllowedIPs = 10.66.0.10/32
+PersistentKeepalive = 25

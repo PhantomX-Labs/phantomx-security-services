@@ -1,0 +1,12 @@
+# Security-host side: /etc/wireguard/wg0.conf
+# Replace every <PLACEHOLDER>. Keep this file mode 0600.
+[Interface]
+Address = 10.66.0.10/24
+ListenPort = 51820
+PrivateKey = <SECURITY_HOST_PRIVATE_KEY>
+
+# Only the node/pool host is allowed as a peer. Add one [Peer] per host that
+# needs to call the services, never a broad 10.66.0.0/24 AllowedIPs route.
+[Peer]
+PublicKey = <NODE_HOST_PUBLIC_KEY>
+AllowedIPs = 10.66.0.11/32

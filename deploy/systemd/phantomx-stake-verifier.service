@@ -1,0 +1,37 @@
+[Unit]
+Description=PhantomX authoritative stake verifier adapter
+Documentation=file:/opt/phantomx-security/README.md
+After=network-online.target wg-quick@wg0.service
+Wants=network-online.target
+Requires=wg-quick@wg0.service
+
+[Service]
+Type=simple
+User=phantomx-sec
+Group=phantomx-sec
+UMask=0077
+EnvironmentFile=/etc/phantomx-security/stake-verifier.env
+ExecStart=/opt/phantomx-security/bin/phantomx-stake-verifier \
+  --listen ${STAKE_VERIFIER_LISTEN} \
+  --backend ${STAKE_VERIFIER_BACKEND} \
+  --records-path ${STAKE_VERIFIER_RECORDS_PATH}
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65536
+StateDirectory=phantomx-security/stake
+StateDirectoryMode=0700
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

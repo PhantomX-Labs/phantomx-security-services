@@ -16,6 +16,12 @@ pub struct StakeVerificationRequest {
     pub asset: String,
     pub amount_atoms: u64,
     pub tx_ref: String,
+    #[serde(default)]
+    pub vout: Option<u32>,
+    #[serde(default)]
+    pub expected_script_pubkey_hex: Option<String>,
+    #[serde(default)]
+    pub require_unspent: Option<bool>,
     pub locked_until: u64,
     pub expires_at: u64,
     pub required_min_atoms: u64,

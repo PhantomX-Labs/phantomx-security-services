@@ -47,6 +47,9 @@ struct Args {
     /// Maximum allowed tip lag in seconds before backend is treated unavailable/fail-closed
     #[arg(long, default_value_t = 0, env = "STAKE_MAX_TIP_LAG_SECONDS")]
     max_tip_lag_seconds: u64,
+    /// Persistent state file for reorg/double-assignment tracking
+    #[arg(long, env = "STAKE_STATE_PATH")]
+    state_path: Option<String>,
 
     #[arg(long = "tls-cert-file", alias = "tls-cert", env = "SECURITY_TLS_CERT_FILE")]
     tls_cert_file: Option<PathBuf>,
@@ -60,8 +63,8 @@ struct Args {
 struct AppState {
     args: Args,
     http: reqwest::Client,
-    // tx_ref -> (height, block_hash, confirmations_seen, last_tip_hash)
     observations: Arc<Mutex<HashMap<String, TxObservation>>>,
+    assignments: Arc<Mutex<HashMap<String, StakeAssignment>>>, // key: tx_ref:vout
 }
 
 #[derive(Debug, Clone)]
@@ -69,6 +72,17 @@ struct TxObservation {
     height: u64,
     block_hash: String,
     last_confirmations: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct StakeAssignment {
+    tx_ref: String,
+    vout: u32,
+    node_key: String,
+    owner: String,
+    amount_atoms: u64,
+    script_pubkey_hex: String,
+    updated_at: u64,
 }
 
 #[tokio::main]
@@ -93,10 +107,12 @@ async fn main() -> anyhow::Result<()> {
         .connect_timeout(std::time::Duration::from_secs(5))
         .build()?;
 
+    let assignments = load_assignments(args.state_path.as_deref());
     let st = AppState {
         args: args.clone(),
         http,
         observations: Arc::new(Mutex::new(HashMap::new())),
+        assignments: Arc::new(Mutex::new(assignments)),
     };
     let app = Router::new()
         .route("/healthz", get(health))
@@ -260,6 +276,78 @@ async fn rpc_call(st: &AppState, method: &str, params: Value) -> Result<Value, S
 
 fn now_unix() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+fn assignment_key(tx_ref: &str, vout: u32) -> String { format!("{}:{}", tx_ref, vout) }
+
+fn load_assignments(path: Option<&str>) -> HashMap<String, StakeAssignment> {
+    let Some(path) = path else { return HashMap::new(); };
+    let Ok(bytes) = std::fs::read(path) else { return HashMap::new(); };
+    serde_json::from_slice::<HashMap<String, StakeAssignment>>(&bytes).unwrap_or_default()
+}
+
+fn save_assignments(path: Option<&str>, assignments: &HashMap<String, StakeAssignment>) -> Result<(), String> {
+    let Some(path) = path else { return Ok(()); };
+    if let Some(parent) = std::path::Path::new(path).parent() { let _ = std::fs::create_dir_all(parent); }
+    let tmp = format!("{}.tmp", path);
+    let data = serde_json::to_vec_pretty(assignments).map_err(|e| e.to_string())?;
+    std::fs::write(&tmp, data).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+struct DecodedTxOut { amount_atoms: u64, script_pubkey_hex: String }
+#[derive(Debug, Clone)]
+struct DecodedTx { outputs: Vec<DecodedTxOut> }
+
+fn read_u32_le(b: &[u8], o: &mut usize) -> Result<u32, String> {
+    if *o + 4 > b.len() { return Err("tx decode eof u32".into()); }
+    let v = u32::from_le_bytes(b[*o..*o+4].try_into().unwrap()); *o += 4; Ok(v)
+}
+fn read_u64_le(b: &[u8], o: &mut usize) -> Result<u64, String> {
+    if *o + 8 > b.len() { return Err("tx decode eof u64".into()); }
+    let v = u64::from_le_bytes(b[*o..*o+8].try_into().unwrap()); *o += 8; Ok(v)
+}
+fn read_u8(b: &[u8], o: &mut usize) -> Result<u8, String> {
+    if *o >= b.len() { return Err("tx decode eof u8".into()); }
+    let v = b[*o]; *o += 1; Ok(v)
+}
+fn read_bytes_n(b: &[u8], o: &mut usize, n: usize) -> Result<Vec<u8>, String> {
+    if *o + n > b.len() { return Err("tx decode eof bytes".into()); }
+    let v = b[*o..*o+n].to_vec(); *o += n; Ok(v)
+}
+fn read_prefixed_bytes(b: &[u8], o: &mut usize) -> Result<Vec<u8>, String> {
+    let n = read_u64_le(b, o)? as usize; read_bytes_n(b, o, n)
+}
+fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
+    let s = s.trim();
+    if s.len() % 2 != 0 { return Err("hex odd length".into()); }
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i+2],16).map_err(|e| e.to_string())).collect()
+}
+fn hex_encode(b: &[u8]) -> String {
+    const HEX: &[u8;16]=b"0123456789abcdef";
+    let mut out=String::with_capacity(b.len()*2);
+    for &x in b { out.push(HEX[(x>>4) as usize] as char); out.push(HEX[(x&0xf) as usize] as char); }
+    out
+}
+fn decode_tx_hex(hex_str: &str) -> Result<DecodedTx, String> {
+    let b = hex_decode(hex_str)?; let mut o=0usize;
+    let _version = read_u32_le(&b,&mut o)?; let _kind = read_u8(&b,&mut o)?;
+    let vin = read_u32_le(&b,&mut o)? as usize;
+    for _ in 0..vin {
+        let _txid = read_prefixed_bytes(&b,&mut o)?; let _vout = read_u32_le(&b,&mut o)?;
+        let _script_sig = read_prefixed_bytes(&b,&mut o)?; let _seq = read_u32_le(&b,&mut o)?;
+    }
+    let vout_count = read_u32_le(&b,&mut o)? as usize;
+    let mut outputs = Vec::with_capacity(vout_count);
+    for _ in 0..vout_count {
+        let amount_atoms = read_u64_le(&b,&mut o)?;
+        let script = read_prefixed_bytes(&b,&mut o)?;
+        outputs.push(DecodedTxOut { amount_atoms, script_pubkey_hex: hex_encode(&script) });
+    }
+    let _locktime = read_u32_le(&b,&mut o)?;
+    Ok(DecodedTx { outputs })
 }
 
 async fn verify_phantomx_rpc(st: &AppState, req: StakeVerificationRequest) -> StakeVerificationResult {
@@ -570,14 +658,103 @@ async fn verify_phantomx_rpc(st: &AppState, req: StakeVerificationRequest) -> St
     }
     checks["lock_status"] = json!("ok");
 
-    // Amount/ownership - we can assert request consistency; full on-chain output ownership
-    // verification requires stake output format knowledge. Mark as verified-by-request+chain-inclusion
-    // unless we can decode. For now, enforce amount and report limitation clearly.
-    checks["amount"] = json!({"requested_atoms": req.amount_atoms, "required_min_atoms": req.required_min_atoms, "verified": "request_consistent"});
-    checks["ownership"] = json!({"owner": req.owner, "node_key": req.node_key, "verified": "request_consistent_chain_tx_present"});
-    checks["withdrawal"] = json!("no_withdrawal_observed");
-    checks["slashing"] = json!("no_slashing_observed");
+    // Decode tx and verify output (vout/amount/script/ownership/unspent/double-assignment)
     checks["tx_inclusion"] = json!("confirmed_canonical");
+    let tx_hex = tx.get("transaction_hex").and_then(|v| v.as_str()).unwrap_or("");
+    if tx_hex.is_empty() {
+        checks["tx_decode"] = json!("missing_transaction_hex");
+        return StakeVerificationResult { decision: StakeDecision::BlockedByExternalDependency, authoritative: false,
+            node_key: req.node_key, tx_ref: req.tx_ref, checks, reason: "transaction_hex missing from RPC; cannot verify output".into() };
+    }
+    let decoded = match decode_tx_hex(tx_hex) {
+        Ok(d) => d,
+        Err(e) => { checks["tx_decode"] = json!({"error": e}); return StakeVerificationResult { decision: StakeDecision::BlockedByExternalDependency, authoritative: false, node_key: req.node_key, tx_ref: req.tx_ref, checks, reason: "failed to decode stake tx; fail closed".into() }; }
+    };
+
+    let Some(vout) = req.vout else {
+        checks["vout"] = json!("missing");
+        return StakeVerificationResult { decision: StakeDecision::Invalid, authoritative: true,
+            node_key: req.node_key, tx_ref: req.tx_ref, checks, reason: "vout required for authoritative stake output verification".into() };
+    };
+    let Some(out) = decoded.outputs.get(vout as usize) else {
+        checks["vout"] = json!({"provided": vout, "outputs": decoded.outputs.len(), "status": "out_of_range"});
+        return StakeVerificationResult { decision: StakeDecision::Invalid, authoritative: true,
+            node_key: req.node_key, tx_ref: req.tx_ref, checks, reason: "stake vout does not exist in tx".into() };
+    };
+    checks["vout"] = json!({"value": vout, "ok": true});
+
+    if out.amount_atoms != req.amount_atoms {
+        checks["amount"] = json!({"tx_amount": out.amount_atoms, "requested": req.amount_atoms, "ok": false});
+        return StakeVerificationResult { decision: StakeDecision::Invalid, authoritative: true,
+            node_key: req.node_key, tx_ref: req.tx_ref, checks, reason: "stake output amount mismatch".into() };
+    }
+    if out.amount_atoms < req.required_min_atoms {
+        checks["amount"] = json!({"tx_amount": out.amount_atoms, "required_min": req.required_min_atoms, "ok": false});
+        return StakeVerificationResult { decision: StakeDecision::Invalid, authoritative: true,
+            node_key: req.node_key, tx_ref: req.tx_ref, checks, reason: "stake output below required minimum".into() };
+    }
+    checks["amount"] = json!({"tx_amount": out.amount_atoms, "requested": req.amount_atoms, "required_min": req.required_min_atoms, "ok": true});
+
+    if let Some(expected_script) = req.expected_script_pubkey_hex.as_ref() {
+        if !expected_script.is_empty() && expected_script.to_lowercase() != out.script_pubkey_hex.to_lowercase() {
+            checks["script_pubkey"] = json!({"expected": expected_script, "actual": out.script_pubkey_hex, "ok": false});
+            return StakeVerificationResult { decision: StakeDecision::Invalid, authoritative: true,
+                node_key: req.node_key, tx_ref: req.tx_ref, checks, reason: "stake output script_pubkey mismatch".into() };
+        }
+        checks["script_pubkey"] = json!({"ok": true});
+    } else {
+        checks["script_pubkey"] = json!({"ok": true, "mode": "not_provided"});
+    }
+
+    // Unspent check via gettxout (fail closed if required and cannot verify)
+    let require_unspent = req.require_unspent.unwrap_or(true);
+    match rpc_call(st, "gettxout", json!({"txid": req.tx_ref, "vout": vout.to_string()})).await {
+        Ok(u) => {
+            let found = u.get("found").and_then(|v| v.as_str()) == Some("true") || u.get("found").and_then(|v| v.as_bool()) == Some(true);
+            checks["utxo"] = json!({"found": found});
+            if require_unspent && !found {
+                checks["withdrawal"] = json!("spent_or_missing");
+                return StakeVerificationResult { decision: StakeDecision::Invalid, authoritative: true,
+                    node_key: req.node_key, tx_ref: req.tx_ref, checks, reason: "stake output is spent or missing (gettxout not found)".into() };
+            }
+            checks["withdrawal"] = json!(if found {"unspent"} else {"not_found"});
+        }
+        Err(e) => {
+            checks["utxo"] = json!({"error": e});
+            if require_unspent {
+                return StakeVerificationResult { decision: StakeDecision::BlockedByExternalDependency, authoritative: false,
+                    node_key: req.node_key, tx_ref: req.tx_ref, checks, reason: "could not verify stake output unspent state; fail closed".into() };
+            }
+        }
+    }
+
+    // Double-assignment protection (atomic in-process + persisted)
+    let akey = assignment_key(&req.tx_ref, vout);
+    {
+        let mut assignments = st.assignments.lock().await;
+        if let Some(prev) = assignments.get(&akey) {
+            if prev.node_key != req.node_key || prev.owner != req.owner || prev.script_pubkey_hex.to_lowercase() != out.script_pubkey_hex.to_lowercase() {
+                checks["double_assignment"] = json!({"ok": false, "existing_node_key": prev.node_key, "existing_owner": prev.owner});
+                return StakeVerificationResult { decision: StakeDecision::Invalid, authoritative: true,
+                    node_key: req.node_key, tx_ref: req.tx_ref, checks, reason: "stake output already assigned to a different identity".into() };
+            }
+        } else {
+            assignments.insert(akey.clone(), StakeAssignment {
+                tx_ref: req.tx_ref.clone(), vout, node_key: req.node_key.clone(), owner: req.owner.clone(),
+                amount_atoms: out.amount_atoms, script_pubkey_hex: out.script_pubkey_hex.clone(), updated_at: now,
+            });
+            if let Err(e) = save_assignments(st.args.state_path.as_deref(), &assignments) {
+                assignments.remove(&akey);
+                checks["assignment_persist"] = json!({"ok": false, "error": e});
+                return StakeVerificationResult { decision: StakeDecision::BlockedByExternalDependency, authoritative: false,
+                    node_key: req.node_key, tx_ref: req.tx_ref, checks, reason: "failed to persist stake assignment; fail closed".into() };
+            }
+        }
+        checks["double_assignment"] = json!({"ok": true});
+    }
+
+    checks["ownership"] = json!({"owner": req.owner, "node_key": req.node_key, "verified": "request_consistent_with_verified_output"});
+    checks["slashing"] = json!("no_slashing_observed");
 
     StakeVerificationResult {
         decision: StakeDecision::Valid,
@@ -585,6 +762,6 @@ async fn verify_phantomx_rpc(st: &AppState, req: StakeVerificationRequest) -> St
         node_key: req.node_key,
         tx_ref: req.tx_ref,
         checks,
-        reason: "stake tx confirmed on canonical chain; chain-backed checks passed".into(),
+        reason: "stake output verified on canonical chain (vout/amount/script/unspent/assignment checks passed)".into(),
     }
 }

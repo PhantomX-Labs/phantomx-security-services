@@ -2,6 +2,7 @@ pub mod audit;
 pub mod canonical;
 pub mod policy;
 pub mod stake;
+pub mod transport;
 
 use serde::{Deserialize, Serialize};
 
@@ -30,13 +31,20 @@ pub struct ApiResponse<T> {
 
 impl<T> ApiResponse<T> {
     pub fn ok(data: T) -> Self {
-        Self { status: "ok".into(), data: Some(data), error: None }
+        Self {
+            status: "ok".into(),
+            data: Some(data),
+            error: None,
+        }
     }
     pub fn err(code: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             status: "error".into(),
             data: None,
-            error: Some(ServiceErrorBody { code: code.into(), message: message.into() }),
+            error: Some(ServiceErrorBody {
+                code: code.into(),
+                message: message.into(),
+            }),
         }
     }
 }

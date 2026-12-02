@@ -29,16 +29,19 @@ function sha256Hex(value) {
   return crypto.createHash('sha256').update(value).digest('hex');
 }
 
-function requestJson(base, route, {method = 'GET', body} = {}) {
+function requestJson(base, route, {method = 'GET', body, headers = {}} = {}) {
   const url = new URL(base.replace(/\/$/, '') + route);
   const payload = body == null ? null : JSON.stringify(body);
   return new Promise((resolve, reject) => {
     const req = http.request(url, {
       method,
       timeout: 5000,
-      headers: payload
-        ? {'content-type': 'application/json', 'content-length': Buffer.byteLength(payload)}
-        : {},
+      headers: {
+        ...(payload
+          ? {'content-type': 'application/json', 'content-length': Buffer.byteLength(payload)}
+          : {}),
+        ...headers,
+      },
     }, (res) => {
       let text = '';
       res.setEncoding('utf8');
@@ -174,9 +177,18 @@ async function main() {
   console.log('PUBKEY_OK');
 
   // 3. Publish, fetch and verify the signed policy.
+  const publishToken = process.env.POLICY_PUBLISH_TOKEN || '';
+  assert(publishToken.length >= 32, 'POLICY_PUBLISH_TOKEN must be configured for the smoke test');
+  const unauthorized = await requestJson(policy, '/v1/policy/publish', {
+    method: 'POST',
+    body: publishBody(),
+  });
+  assert(unauthorized.status === 401, 'policy publish without bearer token must be unauthorized');
+  const publishHeaders = {authorization: `Bearer ${publishToken}`};
   const first = expectOk(await requestJson(policy, '/v1/policy/publish', {
     method: 'POST',
     body: publishBody(),
+    headers: publishHeaders,
   }), 'policy publish v1');
   const fetched = expectOk(await requestJson(policy, '/v1/policy/latest'), 'policy latest v1');
   const verified = verifyEnvelope(fetched, TRUSTED.pubkey);
@@ -188,20 +200,24 @@ async function main() {
   expectError(await requestJson(policy, '/v1/policy/publish', {
     method: 'POST',
     body: publishBody({version: 1}),
+    headers: publishHeaders,
   }), 'ROLLBACK_REJECTED', 'policy rollback');
   expectError(await requestJson(policy, '/v1/policy/publish', {
     method: 'POST',
     body: publishBody({version: 2, policy_id: 'other-policy'}),
+    headers: publishHeaders,
   }), 'POLICY_ID_MISMATCH', 'policy id change');
   const expired = publishBody({version: 2});
   expired.expires_at = expired.issued_at;
   expectError(await requestJson(policy, '/v1/policy/publish', {
     method: 'POST',
     body: expired,
+    headers: publishHeaders,
   }), 'INVALID_EXPIRY', 'policy expiry');
   expectOk(await requestJson(policy, '/v1/policy/publish', {
     method: 'POST',
     body: publishBody({version: 2}),
+    headers: publishHeaders,
   }), 'policy publish v2');
   assert(expectOk(await requestJson(policy, '/v1/policy/latest'), 'policy latest v2').policy.version === 2,
     'policy version did not advance');
@@ -248,10 +264,18 @@ async function main() {
     method: 'POST',
     body: {source: 'phantomx-security-smoke', event: tampered},
   }), 'BAD_HASH', 'audit bad hash');
-  expectError(await requestJson(audit, '/v1/audit/append', {
+  // An exact retry of the last accepted event is acknowledged idempotently.
+  const duplicate = expectOk(await requestJson(audit, '/v1/audit/append', {
     method: 'POST',
     body: {source: 'phantomx-security-smoke', event: event1},
-  }), 'BAD_SEQ', 'audit duplicate seq');
+  }), 'audit duplicate retry');
+  assert(duplicate.accepted === true && duplicate.seq === 1 && duplicate.message === 'duplicate',
+    'audit duplicate retry was not acknowledged idempotently');
+  // A conflicting event with the same sequence is still rejected.
+  expectError(await requestJson(audit, '/v1/audit/append', {
+    method: 'POST',
+    body: {source: 'phantomx-security-smoke', event: makeEvent(1, zero, {source: 'conflict'})},
+  }), 'BAD_SEQ', 'audit conflicting duplicate seq');
 
   const event2 = makeEvent(2, event1.event_hash);
   const ack2 = expectOk(await requestJson(audit, '/v1/audit/append', {

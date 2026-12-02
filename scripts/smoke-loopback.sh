@@ -27,22 +27,27 @@ missing=0
 for bin in "${need_bins[@]}"; do
   [[ -x "$BIN_DIR/$bin" ]] || missing=1
 done
-if [[ "$missing" == "1" ]]; then
-  if [[ "$CARGO_BUILD" != "1" ]]; then
-    echo "Missing security service binaries in $BIN_DIR (CARGO_BUILD=0)" >&2
-    exit 1
-  fi
+if [[ "$CARGO_BUILD" == "1" ]]; then
+  # Always rebuild (incrementally) so the smoke never runs stale binaries
+  # against changed sources.
   echo "Building security services (cargo build --workspace)..."
   (cd "$ROOT" && cargo build --workspace)
+elif [[ "$missing" == "1" ]]; then
+  echo "Missing security service binaries in $BIN_DIR (CARGO_BUILD=0)" >&2
+  exit 1
 fi
 for bin in "${need_bins[@]}"; do
   [[ -x "$BIN_DIR/$bin" ]] || { echo "Missing $BIN_DIR/$bin after build" >&2; exit 1; }
 done
 command -v node >/dev/null || { echo "node is required for the contract smoke" >&2; exit 1; }
 command -v curl >/dev/null || { echo "curl is required to wait for health" >&2; exit 1; }
+command -v openssl >/dev/null || { echo "openssl is required to create a temporary smoke token" >&2; exit 1; }
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/phantomx-security-smoke.XXXXXX")"
 mkdir -p "$WORK/audit" "$WORK/policy" "$WORK/stake"
+PUBLISH_TOKEN="$(openssl rand -hex 32)"
+printf '%s\n' "$PUBLISH_TOKEN" >"$WORK/policy/publish-token"
+chmod 600 "$WORK/policy/publish-token"
 pids=()
 
 cleanup() {
@@ -79,7 +84,8 @@ start_service audit-sink "$BIN_DIR/phantomx-audit-sink" \
   --listen "$AUDIT_LISTEN" \
   --log-path "$WORK/audit/audit-log.jsonl" \
   --state-path "$WORK/audit/audit-state.json"
-start_service policy-authority "$BIN_DIR/phantomx-policy-authority" \
+start_service policy-authority env POLICY_PUBLISH_TOKEN_FILE="$WORK/policy/publish-token" \
+  "$BIN_DIR/phantomx-policy-authority" \
   --listen "$POLICY_LISTEN" \
   --state-path "$WORK/policy/policy-state.json" \
   --key-path "$WORK/policy/policy-signing.key"
@@ -94,6 +100,7 @@ wait_health stake-verifier "http://$STAKE_LISTEN"
 AUDIT_LISTEN="http://$AUDIT_LISTEN" \
 POLICY_LISTEN="http://$POLICY_LISTEN" \
 STAKE_LISTEN="http://$STAKE_LISTEN" \
+POLICY_PUBLISH_TOKEN="$PUBLISH_TOKEN" \
 POOL_SRC="${POOL_SRC:-}" \
 node "$ROOT/scripts/smoke-loopback.js"
 

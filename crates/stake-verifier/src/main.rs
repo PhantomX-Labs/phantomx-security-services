@@ -1,9 +1,15 @@
-use axum::{extract::State, routing::{get, post}, Json, Router};
+use axum::{
+    extract::State,
+    routing::{get, post},
+    Json, Router,
+};
 use clap::Parser;
-use phantomx_security_common::stake::{StakeDecision, StakeVerificationRequest, StakeVerificationResult};
-use phantomx_security_common::ApiResponse;
+use phantomx_security_common::stake::{
+    StakeDecision, StakeVerificationRequest, StakeVerificationResult,
+};
+use phantomx_security_common::{transport::serve_http_or_mtls, ApiResponse};
 use serde_json::json;
-use tracing::info;
+use std::path::PathBuf;
 
 #[derive(Parser, Debug, Clone)]
 struct Args {
@@ -15,6 +21,12 @@ struct Args {
     /// Path to static records JSON for static-records test backend.
     #[arg(long)]
     records_path: Option<String>,
+    #[arg(long, env = "SECURITY_TLS_CERT_FILE")]
+    tls_cert_file: Option<PathBuf>,
+    #[arg(long, env = "SECURITY_TLS_KEY_FILE")]
+    tls_key_file: Option<PathBuf>,
+    #[arg(long, env = "SECURITY_TLS_CLIENT_CA_FILE")]
+    tls_client_ca_file: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -24,24 +36,35 @@ struct AppState {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).init();
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .init();
     let args = Args::parse();
     let st = AppState { args: args.clone() };
     let app = Router::new()
         .route("/healthz", get(health))
         .route("/v1/stake/verify", post(verify))
         .with_state(st);
-    let listener = tokio::net::TcpListener::bind(&args.listen).await?;
-    info!("stake-verifier listening on {}", args.listen);
-    axum::serve(listener, app).await?;
-    Ok(())
+    serve_http_or_mtls(
+        app,
+        &args.listen,
+        args.tls_cert_file.as_deref(),
+        args.tls_key_file.as_deref(),
+        args.tls_client_ca_file.as_deref(),
+    )
+    .await
 }
 
 async fn health(State(st): State<AppState>) -> Json<ApiResponse<serde_json::Value>> {
-    Json(ApiResponse::ok(json!({"status":"ok","backend":st.args.backend,"authoritative":false})))
+    Json(ApiResponse::ok(
+        json!({"status":"ok","backend":st.args.backend,"authoritative":false}),
+    ))
 }
 
-async fn verify(State(st): State<AppState>, Json(req): Json<StakeVerificationRequest>) -> Json<ApiResponse<StakeVerificationResult>> {
+async fn verify(
+    State(st): State<AppState>,
+    Json(req): Json<StakeVerificationRequest>,
+) -> Json<ApiResponse<StakeVerificationResult>> {
     // Default fail-closed: no authoritative on-chain/escrow backend configured.
     if st.args.backend == "unconfigured" {
         return Json(ApiResponse::ok(StakeVerificationResult {
@@ -67,7 +90,10 @@ async fn verify(State(st): State<AppState>, Json(req): Json<StakeVerificationReq
     if st.args.backend == "static-records" {
         // Explicitly NON-AUTHORITATIVE test backend. Never use for production stake eligibility.
         let Some(path) = st.args.records_path.as_ref() else {
-            return Json(ApiResponse::err("CONFIG", "records_path required for static-records backend"));
+            return Json(ApiResponse::err(
+                "CONFIG",
+                "records_path required for static-records backend",
+            ));
         };
         let Ok(bytes) = std::fs::read(path) else {
             return Json(ApiResponse::err("IO", "failed to read records_path"));
@@ -75,7 +101,10 @@ async fn verify(State(st): State<AppState>, Json(req): Json<StakeVerificationReq
         let Ok(records) = serde_json::from_slice::<Vec<serde_json::Value>>(&bytes) else {
             return Json(ApiResponse::err("PARSE", "invalid records json"));
         };
-        let found = records.iter().find(|r| r.get("tx_ref").and_then(|v| v.as_str()) == Some(&req.tx_ref) && r.get("node_key").and_then(|v| v.as_str()) == Some(&req.node_key));
+        let found = records.iter().find(|r| {
+            r.get("tx_ref").and_then(|v| v.as_str()) == Some(&req.tx_ref)
+                && r.get("node_key").and_then(|v| v.as_str()) == Some(&req.node_key)
+        });
         let Some(rec) = found else {
             return Json(ApiResponse::ok(StakeVerificationResult {
                 decision: StakeDecision::Invalid,
@@ -86,13 +115,29 @@ async fn verify(State(st): State<AppState>, Json(req): Json<StakeVerificationReq
                 reason: "No matching static test record. NON-AUTHORITATIVE backend.".into(),
             }));
         };
-        let finality = rec.get("finality_confirmed").and_then(|v| v.as_bool()).unwrap_or(false);
-        let withdrawn = rec.get("withdrawn").and_then(|v| v.as_bool()).unwrap_or(false);
-        let slashed = rec.get("slashed").and_then(|v| v.as_bool()).unwrap_or(false);
-        let amount = rec.get("amount_atoms").and_then(|v| v.as_u64()).unwrap_or(0);
+        let finality = rec
+            .get("finality_confirmed")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let withdrawn = rec
+            .get("withdrawn")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let slashed = rec
+            .get("slashed")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let amount = rec
+            .get("amount_atoms")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
         let ok = finality && !withdrawn && !slashed && amount >= req.required_min_atoms;
         return Json(ApiResponse::ok(StakeVerificationResult {
-            decision: if ok { StakeDecision::Unverifiable } else { StakeDecision::Invalid },
+            decision: if ok {
+                StakeDecision::Unverifiable
+            } else {
+                StakeDecision::Invalid
+            },
             authoritative: false,
             node_key: req.node_key,
             tx_ref: req.tx_ref,
@@ -105,5 +150,8 @@ async fn verify(State(st): State<AppState>, Json(req): Json<StakeVerificationReq
         }));
     }
 
-    Json(ApiResponse::err("UNSUPPORTED_BACKEND", "unsupported backend mode; no authoritative verifier implemented"))
+    Json(ApiResponse::err(
+        "UNSUPPORTED_BACKEND",
+        "unsupported backend mode; no authoritative verifier implemented",
+    ))
 }

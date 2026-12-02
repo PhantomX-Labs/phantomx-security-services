@@ -1248,6 +1248,7 @@ dependencies = [
  "anyhow",
  "axum",
  "clap",
+ "libc",
  "phantomx-security-common",
  "reqwest",
  "rustls",

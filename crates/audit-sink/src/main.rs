@@ -34,6 +34,16 @@ struct Args {
     tls_key_file: Option<PathBuf>,
     #[arg(long = "tls-client-ca-file", alias = "tls-client-ca", env = "SECURITY_TLS_CLIENT_CA_FILE")]
     tls_client_ca_file: Option<PathBuf>,
+
+    /// Archive backend: none | command. "s3-object-lock" is reserved; fails closed until configured with real provider credentials.
+    #[arg(long, default_value = "none", env = "AUDIT_ARCHIVE_MODE")]
+    archive_mode: String,
+    /// Command executed for archive_mode=command. Receives JSON line on stdin. Must exit 0 on success.
+    #[arg(long, env = "AUDIT_ARCHIVE_COMMAND")]
+    archive_command: Option<String>,
+    /// If true, append fails closed when archival fails.
+    #[arg(long, default_value_t = false, env = "AUDIT_ARCHIVE_REQUIRED", num_args = 0..=1, default_missing_value = "true", value_parser = clap::builder::BoolishValueParser::new())]
+    archive_required: bool,
 }
 
 #[derive(Clone)]
@@ -329,6 +339,36 @@ async fn health(State(st): State<AppState>) -> Json<ApiResponse<Health>> {
     }))
 }
 
+async fn archive_event(st: &AppState, line: &str) -> anyhow::Result<()> {
+    match st.args.archive_mode.as_str() {
+        "none" => Ok(()),
+        "command" => {
+            let cmd = st.args.archive_command.as_deref().ok_or_else(|| anyhow::anyhow!("AUDIT_ARCHIVE_COMMAND required for archive_mode=command"))?;
+            let mut child = tokio::process::Command::new("sh")
+                .arg("-lc")
+                .arg(cmd)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .spawn()?;
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(line.as_bytes()).await?;
+                stdin.shutdown().await?;
+            }
+            let out = child.wait_with_output().await?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                anyhow::bail!("archive command failed: {}", stderr.chars().take(300).collect::<String>());
+            }
+            Ok(())
+        }
+        "s3-object-lock" => {
+            anyhow::bail!("archive_mode=s3-object-lock is not configured: requires WORM-capable object storage credentials and Object Lock configuration (BLOCKED_EXTERNAL)")
+        }
+        other => anyhow::bail!("unsupported archive_mode={other}"),
+    }
+}
+
 async fn append(
     State(st): State<AppState>,
     Json(req): Json<AuditAppendRequest>,
@@ -373,6 +413,18 @@ async fn append(
     if let Err(err) = sync_parent_dir(&st.args.log_path).await {
         return Json(ApiResponse::err("DURABLE_WRITE_FAILED", format!("{err:#}")));
     }
+    // Archive before advancing durable state. If archive_required is true and
+    // archival fails, fail closed (no state advance). The log line may exist;
+    // restart recovery and operators must reconcile archive/log continuity.
+    if st.args.archive_mode != "none" {
+        if let Err(err) = archive_event(&st, &line).await {
+            warn!("audit archive failed seq={} err={err:#}", e.seq);
+            if st.args.archive_required {
+                return Json(ApiResponse::err("ARCHIVE_FAILED", format!("{err:#}")));
+            }
+        }
+    }
+
     inner.last_seq = e.seq;
     inner.last_hash = e.event_hash.clone();
     if let Err(err) = save_state(&st.args.state_path, &inner).await {

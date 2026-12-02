@@ -280,20 +280,39 @@ fn now_unix() -> u64 {
 
 fn assignment_key(tx_ref: &str, vout: u32) -> String { format!("{}:{}", tx_ref, vout) }
 
+fn lock_path_for(path: &str) -> String { format!("{}.lock", path) }
+
+fn with_state_file_lock<T>(path: &str, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    use std::os::unix::io::AsRawFd;
+    if let Some(parent) = std::path::Path::new(path).parent() { let _ = std::fs::create_dir_all(parent); }
+    let lock_path = lock_path_for(path);
+    let file = std::fs::OpenOptions::new().create(true).read(true).write(true).open(&lock_path).map_err(|e| e.to_string())?;
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+    if rc != 0 { return Err(std::io::Error::last_os_error().to_string()); }
+    let res = f();
+    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN); }
+    res
+}
+
 fn load_assignments(path: Option<&str>) -> HashMap<String, StakeAssignment> {
     let Some(path) = path else { return HashMap::new(); };
-    let Ok(bytes) = std::fs::read(path) else { return HashMap::new(); };
-    serde_json::from_slice::<HashMap<String, StakeAssignment>>(&bytes).unwrap_or_default()
+    let read = || {
+        let Ok(bytes) = std::fs::read(path) else { return Ok(HashMap::new()); };
+        serde_json::from_slice::<HashMap<String, StakeAssignment>>(&bytes).map_err(|e| e.to_string())
+    };
+    with_state_file_lock(path, read).unwrap_or_default()
 }
 
 fn save_assignments(path: Option<&str>, assignments: &HashMap<String, StakeAssignment>) -> Result<(), String> {
     let Some(path) = path else { return Ok(()); };
-    if let Some(parent) = std::path::Path::new(path).parent() { let _ = std::fs::create_dir_all(parent); }
-    let tmp = format!("{}.tmp", path);
-    let data = serde_json::to_vec_pretty(assignments).map_err(|e| e.to_string())?;
-    std::fs::write(&tmp, data).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
-    Ok(())
+    with_state_file_lock(path, || {
+        if let Some(parent) = std::path::Path::new(path).parent() { let _ = std::fs::create_dir_all(parent); }
+        let tmp = format!("{}.tmp", path);
+        let data = serde_json::to_vec_pretty(assignments).map_err(|e| e.to_string())?;
+        std::fs::write(&tmp, data).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+        Ok(())
+    })
 }
 
 #[derive(Debug, Clone)]

@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+libc = "0.2"
 axum.workspace = true
 clap.workspace = true
 reqwest.workspace = true

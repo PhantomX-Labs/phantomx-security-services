@@ -4,11 +4,15 @@ use axum::{
     Json, Router,
 };
 use clap::Parser;
+use ed25519_dalek::{Signature, VerifyingKey};
 use phantomx_security_common::stake::{
     StakeDecision, StakeVerificationRequest, StakeVerificationResult,
 };
 use phantomx_security_common::{transport::serve_http_or_mtls, ApiResponse};
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -50,6 +54,9 @@ struct Args {
     /// Persistent state file for reorg/double-assignment tracking
     #[arg(long, env = "STAKE_STATE_PATH")]
     state_path: Option<String>,
+    /// Persistent state file for stake ownership binding challenges/bindings
+    #[arg(long, env = "STAKE_BIND_STATE_PATH")]
+    bind_state_path: Option<String>,
 
     #[arg(long = "tls-cert-file", alias = "tls-cert", env = "SECURITY_TLS_CERT_FILE")]
     tls_cert_file: Option<PathBuf>,
@@ -65,6 +72,7 @@ struct AppState {
     http: reqwest::Client,
     observations: Arc<Mutex<HashMap<String, TxObservation>>>,
     assignments: Arc<Mutex<HashMap<String, StakeAssignment>>>, // key: tx_ref:vout
+    bind_state: Arc<Mutex<StakeBindState>>,
 }
 
 #[derive(Debug, Clone)]
@@ -83,6 +91,66 @@ struct StakeAssignment {
     amount_atoms: u64,
     script_pubkey_hex: String,
     updated_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StakeBindChallenge {
+    challenge_id: String,
+    chain_id: String,
+    network: String,
+    stake_outpoint: String, // txid:vout
+    script_pubkey_hex: String,
+    node_pubkey: String,
+    nonce_hex: String,
+    issued_at: u64,
+    expires_at: u64,
+    used_at: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StakeBindRecord {
+    stake_outpoint: String,
+    script_pubkey_hex: String,
+    node_pubkey: String,
+    nonce_hex: String,
+    issued_at: u64,
+    expires_at: u64,
+    signature_hex: String,
+    verified_at: u64,
+    verification_result: String,
+    revocation_reason: Option<String>,
+    revoked_at: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct StakeBindState {
+    challenges: HashMap<String, StakeBindChallenge>, // nonce_hex -> challenge
+    bindings: HashMap<String, StakeBindRecord>,      // stake_outpoint -> binding
+    used_nonces: HashMap<String, u64>,               // nonce_hex -> used_at
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct StakeBindChallengeReq {
+    chain_id: String,
+    network: String,
+    stake_outpoint: String,
+    script_pubkey_hex: String,
+    node_pubkey: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct StakeBindVerifyReq {
+    chain_id: String,
+    network: String,
+    stake_outpoint: String,
+    script_pubkey_hex: String,
+    node_pubkey: String,
+    nonce_hex: String,
+    issued_at: u64,
+    expires_at: u64,
+    signature_hex: String,
+    /// Ed25519 public key hex (32 bytes) that controls the stake script_pubkey; sha256(pubkey) must match script pubkey hash.
+    stake_owner_pubkey_hex: String,
 }
 
 #[tokio::main]
@@ -108,15 +176,19 @@ async fn main() -> anyhow::Result<()> {
         .build()?;
 
     let assignments = load_assignments(args.state_path.as_deref());
+    let bind_state = load_bind_state(args.bind_state_path.as_deref());
     let st = AppState {
         args: args.clone(),
         http,
         observations: Arc::new(Mutex::new(HashMap::new())),
         assignments: Arc::new(Mutex::new(assignments)),
+        bind_state: Arc::new(Mutex::new(bind_state)),
     };
     let app = Router::new()
         .route("/healthz", get(health))
         .route("/v1/stake/verify", post(verify))
+        .route("/v1/stake/bind/challenge", post(stake_bind_challenge))
+        .route("/v1/stake/bind/verify", post(stake_bind_verify))
         .with_state(st);
     serve_http_or_mtls(
         app,
@@ -315,6 +387,27 @@ fn save_assignments(path: Option<&str>, assignments: &HashMap<String, StakeAssig
     })
 }
 
+fn load_bind_state(path: Option<&str>) -> StakeBindState {
+    let Some(path) = path else { return StakeBindState::default(); };
+    let read = || {
+        let Ok(bytes) = std::fs::read(path) else { return Ok(StakeBindState::default()); };
+        serde_json::from_slice::<StakeBindState>(&bytes).map_err(|e| e.to_string())
+    };
+    with_state_file_lock(path, read).unwrap_or_default()
+}
+
+fn save_bind_state(path: Option<&str>, state: &StakeBindState) -> Result<(), String> {
+    let Some(path) = path else { return Ok(()); };
+    with_state_file_lock(path, || {
+        if let Some(parent) = std::path::Path::new(path).parent() { let _ = std::fs::create_dir_all(parent); }
+        let tmp = format!("{}.tmp", path);
+        let data = serde_json::to_vec_pretty(state).map_err(|e| e.to_string())?;
+        std::fs::write(&tmp, data).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+        Ok(())
+    })
+}
+
 #[derive(Debug, Clone)]
 struct DecodedTxOut { amount_atoms: u64, script_pubkey_hex: String }
 #[derive(Debug, Clone)]
@@ -367,6 +460,163 @@ fn decode_tx_hex(hex_str: &str) -> Result<DecodedTx, String> {
     }
     let _locktime = read_u32_le(&b,&mut o)?;
     Ok(DecodedTx { outputs })
+}
+
+fn stake_bind_message(chain_id: &str, network: &str, stake_outpoint: &str, script_pubkey_hex: &str, node_pubkey: &str, nonce_hex: &str, issued_at: u64, expires_at: u64) -> String {
+    format!("PHANTOMX-STAKE-BIND-v1\n{chain_id}\n{network}\n{stake_outpoint}\n{script_pubkey_hex}\n{node_pubkey}\n{nonce_hex}\n{issued_at}\n{expires_at}")
+}
+
+fn hex32(hexs: &str) -> Result<[u8;32], String> {
+    let b = hex::decode(hexs).map_err(|e| e.to_string())?;
+    b.try_into().map_err(|_| "expected 32 bytes".to_string())
+}
+fn hex64(hexs: &str) -> Result<[u8;64], String> {
+    let b = hex::decode(hexs).map_err(|e| e.to_string())?;
+    b.try_into().map_err(|_| "expected 64 bytes".to_string())
+}
+
+async fn stake_outpoint_spent(st: &AppState, stake_outpoint: &str) -> Result<bool, String> {
+    // stake_outpoint format txid:vout
+    let mut parts = stake_outpoint.split(':');
+    let txid = parts.next().ok_or("bad outpoint")?;
+    let vout = parts.next().ok_or("bad outpoint")?.parse::<u64>().map_err(|_| "bad vout")?;
+    if parts.next().is_some() { return Err("bad outpoint".into()); }
+    let txout = rpc_call(st, "gettxout", json!({"txid": txid, "vout": vout})).await?;
+    // gettxout returns {"found":"false"} or found false when not in UTXO set.
+    let found = txout.get("found").and_then(|v| v.as_str()) == Some("true")
+        || txout.get("found").and_then(|v| v.as_bool()) == Some(true);
+    Ok(!found)
+}
+
+async fn stake_bind_challenge(State(st): State<AppState>, Json(req): Json<StakeBindChallengeReq>) -> Json<ApiResponse<Value>> {
+    let now = now_unix();
+    let expires_at = now.saturating_add(600); // 10 minutes
+    let mut nonce = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut nonce);
+    let nonce_hex = hex::encode(nonce);
+    let stake_outpoint = req.stake_outpoint.trim().to_string();
+    let script_pubkey_hex = req.script_pubkey_hex.trim().to_lowercase();
+    let node_pubkey = req.node_pubkey.trim().to_lowercase();
+    if stake_outpoint.is_empty() || script_pubkey_hex.is_empty() || node_pubkey.is_empty() {
+        return Json(ApiResponse::err("BAD_REQUEST", "missing required fields"));
+    }
+    let msg = stake_bind_message(&req.chain_id, &req.network, &stake_outpoint, &script_pubkey_hex, &node_pubkey, &nonce_hex, now, expires_at);
+    let challenge = StakeBindChallenge {
+        challenge_id: nonce_hex.clone(), chain_id: req.chain_id, network: req.network, stake_outpoint, script_pubkey_hex, node_pubkey, nonce_hex: nonce_hex.clone(), issued_at: now, expires_at, used_at: None,
+    };
+    let mut bs = st.bind_state.lock().await;
+    bs.challenges.insert(nonce_hex.clone(), challenge);
+    if let Err(e) = save_bind_state(st.args.bind_state_path.as_deref(), &bs) {
+        return Json(ApiResponse::err("INTERNAL", e));
+    }
+    Json(ApiResponse { status: "ok".into(), data: Some(json!({
+        "domain":"PHANTOMX-STAKE-BIND-v1",
+        "message": msg,
+        "nonce_hex": nonce_hex,
+        "issued_at": now,
+        "expires_at": expires_at,
+        "expires_in_seconds": 600
+    })), error: None })
+}
+
+async fn stake_bind_verify(State(st): State<AppState>, Json(req): Json<StakeBindVerifyReq>) -> Json<ApiResponse<Value>> {
+    let now = now_unix();
+    let stake_outpoint = req.stake_outpoint.trim().to_string();
+    let script_pubkey_hex = req.script_pubkey_hex.trim().to_lowercase();
+    let node_pubkey = req.node_pubkey.trim().to_lowercase();
+    let nonce_hex = req.nonce_hex.trim().to_lowercase();
+    let sig_hex = req.signature_hex.trim().to_lowercase();
+    let owner_pub_hex = req.stake_owner_pubkey_hex.trim().to_lowercase();
+
+    let mut audit = json!({
+        "stake_outpoint": stake_outpoint,
+        "script_pubkey": script_pubkey_hex,
+        "node_pubkey": node_pubkey,
+        "nonce": nonce_hex,
+        "issued_at": req.issued_at,
+        "expires_at": req.expires_at,
+        "signature": sig_hex,
+        "verified_at": now,
+        "verification_result": "INVALID",
+        "revocation_reason": Value::Null
+    });
+
+    let fail = |reason: &str, audit: Value| -> Json<ApiResponse<Value>> {
+        let mut a = audit;
+        a["verification_result"] = json!("INVALID");
+        a["reason"] = json!(reason);
+        Json(ApiResponse { status: "ok".into(), data: Some(json!({"bound": false, "reason": reason, "audit": a})), error: None })
+    };
+
+    if req.expires_at <= now { return fail("expired", audit); }
+    if req.expires_at.saturating_sub(req.issued_at) > 600 { return fail("expiry_window_too_large", audit); }
+
+    // replay/nonce
+    {
+        let bs = st.bind_state.lock().await;
+        if bs.used_nonces.contains_key(&nonce_hex) { return fail("nonce_reused", audit); }
+        match bs.challenges.get(&nonce_hex) {
+            Some(c) => {
+                if c.used_at.is_some() { return fail("nonce_reused", audit); }
+                if c.stake_outpoint != stake_outpoint || c.script_pubkey_hex != script_pubkey_hex || c.node_pubkey != node_pubkey || c.issued_at != req.issued_at || c.expires_at != req.expires_at || c.chain_id != req.chain_id || c.network != req.network {
+                    return fail("challenge_mismatch", audit);
+                }
+            }
+            None => return fail("challenge_not_found", audit),
+        }
+    }
+
+    // revoke if spent
+    match stake_outpoint_spent(&st, &stake_outpoint).await {
+        Ok(true) => {
+            let mut bs = st.bind_state.lock().await;
+            if let Some(b) = bs.bindings.get_mut(&stake_outpoint) {
+                b.verification_result = "REVOKED".into();
+                b.revocation_reason = Some("stake_outpoint_spent".into());
+                b.revoked_at = Some(now);
+            }
+            let _ = save_bind_state(st.args.bind_state_path.as_deref(), &bs);
+            audit["verification_result"] = json!("REVOKED");
+            audit["revocation_reason"] = json!("stake_outpoint_spent");
+            return Json(ApiResponse { status: "ok".into(), data: Some(json!({"bound": false, "reason": "stake_outpoint_spent", "audit": audit})), error: None });
+        }
+        Ok(false) => {}
+        Err(e) => { return fail(&format!("stake_outpoint_check_failed: {e}"), audit); }
+    }
+
+    // verify script_pubkey is P2PK-Ed25519 v1: 01 20 <sha256(pubkey)>
+    let script_bytes = match hex::decode(&script_pubkey_hex) { Ok(b) => b, Err(e) => return fail(&format!("bad_script_pubkey_hex: {e}"), audit) };
+    let owner_pub = match hex32(&owner_pub_hex) { Ok(b) => b, Err(e) => return fail(&format!("bad_stake_owner_pubkey_hex: {e}"), audit) };
+    let pk_hash = Sha256::digest(owner_pub);
+    let expected_script = {
+        let mut v = Vec::with_capacity(34);
+        v.push(0x01); v.push(0x20); v.extend_from_slice(&pk_hash); v
+    };
+    if script_bytes != expected_script {
+        return fail("owner_pubkey_does_not_control_script_pubkey", audit);
+    }
+
+    let sig_bytes = match hex64(&sig_hex) { Ok(b) => b, Err(e) => return fail(&format!("bad_signature_hex: {e}"), audit) };
+    let vk = match VerifyingKey::from_bytes(&owner_pub) { Ok(k) => k, Err(e) => return fail(&format!("bad_owner_pubkey: {e}"), audit) };
+    let sig = Signature::from_bytes(&sig_bytes);
+    let msg = stake_bind_message(&req.chain_id, &req.network, &stake_outpoint, &script_pubkey_hex, &node_pubkey, &nonce_hex, req.issued_at, req.expires_at);
+    if vk.verify_strict(msg.as_bytes(), &sig).is_err() {
+        return fail("invalid_signature", audit);
+    }
+
+    let mut bs = st.bind_state.lock().await;
+    if bs.used_nonces.contains_key(&nonce_hex) { return fail("nonce_reused", audit); }
+    if let Some(c) = bs.challenges.get_mut(&nonce_hex) { c.used_at = Some(now); }
+    bs.used_nonces.insert(nonce_hex.clone(), now);
+    let rec = StakeBindRecord {
+        stake_outpoint: stake_outpoint.clone(), script_pubkey_hex, node_pubkey, nonce_hex, issued_at: req.issued_at, expires_at: req.expires_at, signature_hex: sig_hex, verified_at: now, verification_result: "VALID".into(), revocation_reason: None, revoked_at: None,
+    };
+    bs.bindings.insert(stake_outpoint.clone(), rec);
+    if let Err(e) = save_bind_state(st.args.bind_state_path.as_deref(), &bs) {
+        return Json(ApiResponse::err("INTERNAL", e));
+    }
+    audit["verification_result"] = json!("VALID");
+    Json(ApiResponse { status: "ok".into(), data: Some(json!({"bound": true, "audit": audit})), error: None })
 }
 
 async fn verify_phantomx_rpc(st: &AppState, req: StakeVerificationRequest) -> StakeVerificationResult {

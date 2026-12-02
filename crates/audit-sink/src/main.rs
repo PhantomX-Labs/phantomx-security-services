@@ -28,11 +28,11 @@ struct Args {
     log_path: PathBuf,
     #[arg(long, default_value = "./data/audit-state.json")]
     state_path: PathBuf,
-    #[arg(long, env = "SECURITY_TLS_CERT_FILE")]
+    #[arg(long = "tls-cert-file", alias = "tls-cert", env = "SECURITY_TLS_CERT_FILE")]
     tls_cert_file: Option<PathBuf>,
-    #[arg(long, env = "SECURITY_TLS_KEY_FILE")]
+    #[arg(long = "tls-key-file", alias = "tls-key", env = "SECURITY_TLS_KEY_FILE")]
     tls_key_file: Option<PathBuf>,
-    #[arg(long, env = "SECURITY_TLS_CLIENT_CA_FILE")]
+    #[arg(long = "tls-client-ca-file", alias = "tls-client-ca", env = "SECURITY_TLS_CLIENT_CA_FILE")]
     tls_client_ca_file: Option<PathBuf>,
 }
 
@@ -53,7 +53,17 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
-    let args = Args::parse();
+    let mut args = Args::parse();
+    // Backward compatibility with the earlier VPS deployment env names.
+    if args.tls_cert_file.is_none() {
+        args.tls_cert_file = std::env::var_os("TLS_CERT_PATH").map(PathBuf::from);
+    }
+    if args.tls_key_file.is_none() {
+        args.tls_key_file = std::env::var_os("TLS_KEY_PATH").map(PathBuf::from);
+    }
+    if args.tls_client_ca_file.is_none() {
+        args.tls_client_ca_file = std::env::var_os("TLS_CLIENT_CA_PATH").map(PathBuf::from);
+    }
     if let Some(parent) = args.log_path.parent() {
         fs::create_dir_all(parent).await?;
     }

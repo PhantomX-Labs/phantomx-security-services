@@ -30,7 +30,7 @@ struct Args {
     #[arg(long, default_value = "./data/policy-signing.key")]
     key_path: PathBuf,
     #[arg(long, env = "POLICY_PUBLISH_TOKEN_FILE")]
-    publish_token_file: PathBuf,
+    publish_token_file: Option<PathBuf>,
     #[arg(long, env = "POLICY_SIGNING_PROVIDER", default_value = "file")]
     signing_provider: String,
     #[arg(long, env = "POLICY_PKCS11_MODULE")]
@@ -41,11 +41,11 @@ struct Args {
     pkcs11_pin_file: Option<PathBuf>,
     #[arg(long, env = "POLICY_PKCS11_KEY_LABEL")]
     pkcs11_key_label: Option<String>,
-    #[arg(long, env = "SECURITY_TLS_CERT_FILE")]
+    #[arg(long = "tls-cert-file", alias = "tls-cert", env = "SECURITY_TLS_CERT_FILE")]
     tls_cert_file: Option<PathBuf>,
-    #[arg(long, env = "SECURITY_TLS_KEY_FILE")]
+    #[arg(long = "tls-key-file", alias = "tls-key", env = "SECURITY_TLS_KEY_FILE")]
     tls_key_file: Option<PathBuf>,
-    #[arg(long, env = "SECURITY_TLS_CLIENT_CA_FILE")]
+    #[arg(long = "tls-client-ca-file", alias = "tls-client-ca", env = "SECURITY_TLS_CLIENT_CA_FILE")]
     tls_client_ca_file: Option<PathBuf>,
 }
 
@@ -79,11 +79,48 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
-    let args = Args::parse();
+    let mut args = Args::parse();
+    // Backward compatibility with the earlier VPS deployment env names.
+    if args.tls_cert_file.is_none() {
+        args.tls_cert_file = std::env::var_os("TLS_CERT_PATH").map(PathBuf::from);
+    }
+    if args.tls_key_file.is_none() {
+        args.tls_key_file = std::env::var_os("TLS_KEY_PATH").map(PathBuf::from);
+    }
+    if args.tls_client_ca_file.is_none() {
+        args.tls_client_ca_file = std::env::var_os("TLS_CLIENT_CA_PATH").map(PathBuf::from);
+    }
     if let Some(p) = args.state_path.parent() {
         fs::create_dir_all(p).await?;
     }
-    let publish_token_hash = load_publish_token_hash(&args.publish_token_file)?;
+    let publish_token_hash = match args.publish_token_file.clone() {
+        Some(path) => load_publish_token_hash(&path)?,
+        None => {
+            let path = args
+                .state_path
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new("."))
+                .join("publish-token");
+            if !path.exists() {
+                use rand::RngCore;
+                let mut bytes = [0u8; 32];
+                rand::rngs::OsRng.fill_bytes(&mut bytes);
+                let token = hex::encode(bytes);
+                fs::write(&path, format!("{token}\n")).await?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).await?;
+                }
+                tracing::warn!(
+                    "POLICY_PUBLISH_TOKEN_FILE not set; generated publish token at {} - provision/rotate for production",
+                    path.display()
+                );
+            }
+            args.publish_token_file = Some(path.clone());
+            load_publish_token_hash(&path)?
+        }
+    };
     let signing: Arc<dyn PolicySigner> = match args.signing_provider.as_str() {
         "file" => {
             if let Some(p) = args.key_path.parent() {
